@@ -84,13 +84,159 @@ async function login(page) {
     }
 }
 
+// The new posts and comments (N.feed): what is taken away from the page is new for it. The stream
+// is not in the stack: its events are made up.
+async function liveFeed(page) {
+    const ids = () => page.$$eval("#postlist > div[data-hpid]", (l) => l.map((p) => p.id));
+    const take = (n) => page.evaluate((n) => [...document.querySelectorAll("#postlist > div[data-hpid]")].slice(0, n).forEach((p) => p.remove()), n);
+    const event = (e) => page.evaluate((e) => window.N.feed.event(e), e);
+    const same = async (before, what) => {
+        const now = await ids();
+        if (now.join() !== before.join()) {
+            throw new Error(`${what}: posts ${now}, expected ${before}`);
+        }
+    };
+    await page.waitForSelector("#postlist > div[data-hpid]", { timeout: 8000 });
+    const before = await ids();
+
+    // at the top of the page they are shown at once
+    await take(2);
+    await event({ what: "post", kind: "user", hpid: 1 });
+    await page.waitForFunction((n) => document.querySelectorAll("#postlist > div[data-hpid]").length === n, { timeout: 8000 }, before.length);
+    await same(before, "at the top");
+
+    // further down a button says it
+    await take(1);
+    await page.evaluate(() => window.scrollTo(0, 400));
+    await event({ what: "post", kind: "user", hpid: 1 });
+    await page.waitForSelector(".feed-new button", { visible: true, timeout: 8000 });
+    await same(before.slice(1), "further down");
+    await page.screenshot({ path: path.join(OUT, "shots", "new-posts.png") });
+    await page.click(".feed-new button");
+    await page.waitForFunction(() => window.scrollY === 0 && !document.querySelector(".feed-new"), { timeout: 5000 });
+    await same(before, "after the button");
+}
+
+// A post that is edited gets its text again, and one that is deleted goes away; a board shows only
+// its own new posts
+async function liveBoard(page, board) {
+    const ids = () => page.$$eval("#postlist > div[data-hpid]", (l) => l.map((p) => p.id));
+    const event = (e) => page.evaluate((e) => window.N.feed.event(e), e);
+    await page.waitForSelector("#postlist > div[data-hpid]", { timeout: 8000 });
+    await page.waitForNetworkIdle({ idleTime: 300, timeout: 8000 });
+    const before = await ids();
+    const [first, text] = await page.$eval("#postlist > div[data-hpid]", (p) => {
+        const text = p.querySelector(".nerdz_message, .news").textContent.trim();
+        p.querySelector(".nerdz_message, .news").textContent = "the old text";
+        return [Number(p.dataset.hpid), text];
+    });
+    await event({ what: "post_edit", ...board, hpid: first });
+    await page.waitForFunction((t) => document.querySelector("#postlist .nerdz_message, #postlist .news").textContent.trim().slice(0, 20) === t, { timeout: 8000 }, text.slice(0, 20));
+    if ((await ids()).join() !== before.join()) {
+        throw new Error(`edited: posts ${await ids()}, expected ${before}`);
+    }
+    // deleted: the page is not asked for it, so it comes back with the next new post
+    await event({ what: "post_delete", ...board, hpid: first });
+    await page.waitForFunction((id) => !document.getElementById(id), { timeout: 3000 }, before[0]);
+    await event({ what: "post", kind: board.kind, board: board.board + 1, hpid: 1 });
+    await page.waitForNetworkIdle({ idleTime: 600, timeout: 8000 });
+    if ((await ids()).join() !== before.slice(1).join()) {
+        throw new Error("a post of another board was looked for");
+    }
+    await event({ what: "post", ...board, hpid: first });
+    await page.waitForFunction((n) => document.querySelectorAll("#postlist > div[data-hpid]").length === n, { timeout: 8000 }, before.length);
+    if ((await ids()).join() !== before.join()) {
+        throw new Error(`new on the board: posts ${await ids()}, expected ${before}`);
+    }
+}
+
+// the same for the comments of a post, while the user writes one
+async function liveComments(page) {
+    const ids = () => page.$$eval("#postlist .singlecomment", (l) => l.map((c) => c.dataset.hcid));
+    const before = await ids();
+    await page.type("#postlist .frmcomment textarea", "half a comment");
+    const [post] = await page.$$eval("#postlist div[data-hpid][data-type]", (l) => l.map((p) => ({ kind: p.dataset.type === "project" ? "project" : "user", hpid: Number(p.dataset.hpid) })));
+    await page.evaluate((e) => {
+        [...document.querySelectorAll("#postlist .singlecomment")].pop().remove();
+        // another post: nothing to do
+        window.N.feed.event({ what: "comment", kind: e.kind, hpid: e.hpid + 1000, hcid: 1 });
+        window.N.feed.event({ what: "comment", kind: e.kind, hpid: e.hpid, hcid: 1 });
+    }, post);
+    await page.waitForFunction((n) => document.querySelectorAll("#postlist .singlecomment").length === n, { timeout: 8000 }, before.length);
+    // twice changes nothing
+    await page.evaluate((e) => window.N.feed.event({ what: "comment", kind: e.kind, hpid: e.hpid, hcid: 1 }), post);
+    await page.waitForNetworkIdle({ idleTime: 600, timeout: 8000 });
+    const now = await ids();
+    if (now.join() !== before.join()) {
+        throw new Error(`live comments: ${now}, expected ${before}`);
+    }
+    // an older one that changed is asked for alone
+    await page.evaluate((e) => {
+        const old = document.querySelector("#postlist .singlecomment");
+        old.querySelector(".nerdz_comments").textContent = "the old text";
+        window.N.feed.event({ what: "comment", kind: e.kind, hpid: e.hpid, hcid: Number(old.dataset.hcid) });
+    }, post);
+    await page.waitForFunction(() => !/the old text/.test(document.querySelector("#postlist .singlecomment").textContent), { timeout: 8000 });
+    // deleted: it goes away
+    await page.evaluate((e) => window.N.feed.event({ what: "comment_delete", kind: e.kind, hpid: e.hpid, hcid: e.hcid }), { ...post, hcid: Number(before[0]) });
+    await page.waitForFunction((id) => !document.querySelector(`#postlist .singlecomment[data-hcid="${id}"]`), { timeout: 3000 }, before[0]);
+    await page.waitForNetworkIdle({ idleTime: 600, timeout: 8000 });
+    const state = await page.evaluate(() => [document.querySelector("#postlist .frmcomment textarea").value, document.activeElement.name]);
+    if (state.join() !== "half a comment,message") {
+        throw new Error(`live comments: the comment being written became ${state}`);
+    }
+    await page.$eval("#postlist .frmcomment textarea", (t) => { t.value = ""; });
+}
+
+// The pictures of the followed users load when they are on screen: who goes online moves to the top
+// of the list, without a scroll, and gets theirs too
+async function presencePictures(page) {
+    // the last one is far below
+    const style = await page.evaluateOnNewDocument(() => {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(".presence-list > li:last-child { margin-top: 6000px !important; }");
+        document.adoptedStyleSheets = [sheet];
+    });
+    // a picture the browser has is shown at once, on screen or not
+    await page.setCacheEnabled(false);
+    await page.reload({ waitUntil: "networkidle0", timeout: 30000 });
+    const loaded = (id) => page.$eval(`.presence-list > li[data-id="${id}"] img`, (img) => img.complete && img.naturalWidth > 0);
+    const last = await page.$eval(".presence-list > li:last-child", (li) => Number(li.dataset.id));
+    if (await loaded(last)) {
+        throw new Error("the picture of a followed user far below is loaded at once");
+    }
+    await page.evaluate((id) => window.N.presence.update([{ id, devices: ["mobile"] }]), last);
+    if (await page.$eval(".presence-list > li", (li) => Number(li.dataset.id)) !== last) {
+        throw new Error("who goes online is not the first of the list");
+    }
+    for (let i = 0; i < 30 && !await loaded(last); i++) {
+        await new Promise((r) => setTimeout(r, 100));
+    }
+    await page.setCacheEnabled(true);
+    await page.removeScriptToEvaluateOnNewDocument(style.identifier);
+    if (!await loaded(last)) {
+        throw new Error("who goes online has no picture");
+    }
+    await page.reload({ waitUntil: "networkidle0", timeout: 30000 });
+}
+
 // Interactions: each returns an error string, or nothing when it works.
 const INTERACTIONS = {
     "user /home.php 1440": async (page) => {
+        await presencePictures(page);
+        await liveFeed(page);
         await page.click("#postlist .showcomments");
         await page.waitForSelector("#postlist .comment-form, #postlist .singlecomment", { timeout: 8000 });
         await page.click(".notifybtn");
         await page.waitForSelector("#notify_list", { visible: true, timeout: 8000 });
+        await page.waitForFunction(() => /reacted to your post/.test(document.querySelector("#notify_list").textContent), { timeout: 8000 });
+        await page.screenshot({ path: path.join(OUT, "shots", "notifications.png") });
+        // the votes lead to who voted
+        await Promise.all([
+            page.waitForNavigation({ waitUntil: "networkidle0", timeout: 15000 }),
+            page.click('#notify_list a[href*="?votes=post"]')
+        ]);
+        await page.waitForSelector(".votes-dialog li", { timeout: 8000 });
     },
     "user /home.php 360": async (page) => {
         await page.click(".menu-toggle");
@@ -101,7 +247,22 @@ const INTERACTIONS = {
     },
     "user /tester.2 1440": async (page) => {
         await page.waitForSelector("#postlist .singlecomment", { timeout: 8000 });
+        await liveComments(page);
+        await page.waitForSelector("#postlist .singlecomment img.reaction-inline[alt=':heart:']", { timeout: 3000 });
+        // who voted
+        await page.click("#postlist .thumbs-counter");
+        await page.waitForFunction(() => document.querySelectorAll(".votes-dialog li").length === 5, { timeout: 5000 });
+        await page.screenshot({ path: path.join(OUT, "shots", "votes.png") });
+        await page.click(".votes-dialog .votes-close");
+        await page.waitForFunction(() => !document.querySelector(".votes-dialog"), { timeout: 3000 });
+        // :name completes the name of a reaction
+        await page.type("#postlist textarea", "wow :hear");
+        await page.waitForSelector(".atwho-view li img.reaction-inline", { visible: true, timeout: 5000 });
+        await page.screenshot({ path: path.join(OUT, "shots", "complete.png") });
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => /^wow :heart:\s*$/.test(document.querySelector("#postlist textarea").value), { timeout: 3000 });
     },
+    "user /compilers: 1440": (page) => liveBoard(page, { kind: "project", board: 1 }),
     "user /pm.php 1440": async (page) => {
         await page.click("#inbox");
         await page.waitForSelector("#getto", { timeout: 8000 });
@@ -121,6 +282,14 @@ const INTERACTIONS = {
             if (tab === "projects") {
                 await page.click("#content .manageproject");
                 await page.waitForSelector("#content #edprojform", { timeout: 8000 });
+            }
+            if (tab === "applications") {
+                // the secret can't be shown, only made again
+                await page.click("#content .manage");
+                await page.waitForSelector("#content #newsecret", { timeout: 8000 });
+                page.once("dialog", (d) => d.accept());
+                await page.click("#newsecret");
+                await page.waitForFunction(() => /^[0-9a-f]{64}$/.test(document.querySelector("#newsecret-res code")?.textContent), { timeout: 8000 });
             }
         }
         // the theme and accent tiles apply at once and are stored; then back to the defaults
@@ -144,6 +313,7 @@ const INTERACTIONS = {
         }
     },
     "user /tester. 1440": async (page) => {
+        await liveBoard(page, { kind: "user", board: 1 });
         // the user menu of the navigation bar, with its theme tiles
         await page.click(".usermenu-toggle");
         await page.waitForSelector("#usermenu .tile-picker[data-pick=theme] .tile", { visible: true, timeout: 3000 });
