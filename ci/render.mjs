@@ -306,6 +306,14 @@ const INTERACTIONS = {
         await page.waitForSelector("#getto", { timeout: 8000 });
         await page.click("#getto .getconv");
         await page.waitForSelector("#conversation div[id^=pm]", { timeout: 8000 });
+        // a notification opens the conversation with its user, not the first of the list
+        const user = await page.$$eval("#getto .getconv", (links) => links.at(-1).textContent.trim());
+        await page.goto(new URL("/pm.php?with=" + encodeURIComponent(user), page.url()).href);
+        await page.waitForSelector("#conversation div[id^=pm]", { timeout: 8000 });
+        const to = await page.$eval("#conversation #to", (e) => e.value);
+        if (to !== user) {
+            throw new Error(`/pm.php?with=${user} opened the conversation with ${to}`);
+        }
         await page.click("#form");
         await page.waitForSelector("#content #convfrm textarea", { timeout: 8000 });
     },
@@ -328,6 +336,57 @@ const INTERACTIONS = {
                 page.once("dialog", (d) => d.accept());
                 await page.click("#newsecret");
                 await page.waitForFunction(() => /^[0-9a-f]{64}$/.test(document.querySelector("#newsecret-res code")?.textContent), { timeout: 8000 });
+                // in the public list only while its owner wants it
+                for (const listed of [true, false]) {
+                    await page.click("#edappform input[name=listed]");
+                    await page.click("#edappform [type=submit]");
+                    await page.waitForFunction(() => document.querySelector("#edappform #res").textContent === "OK", { timeout: 8000 });
+                    const names = await page.evaluate(async () => {
+                        document.querySelector("#edappform #res").textContent = "";
+                        const html = await (await fetch("/applications.php")).text();
+                        return [...new DOMParser().parseFromString(html, "text/html").querySelectorAll(".apps-list li b")].map((b) => b.textContent);
+                    });
+                    if (names.join() !== (listed ? "NERDZ,bridge,robot" : "NERDZ,bridge")) {
+                        throw new Error(`listed ${listed}, the public list has: ${names}`);
+                    }
+                }
+                // the badge: only of the official ones, in the list and where they are authorized
+                const badges = await page.evaluate(async () => {
+                    const authorize = "/oauth2/authorize.php?response_type=code&scope=profile:read&redirect_uri=https%3A%2F%2Fexample.com%2F";
+                    const names = [];
+                    for (const url of ["/applications.php", `${authorize}cb&client_id=1`, `${authorize}cb3&client_id=3`]) {
+                        const doc = new DOMParser().parseFromString(await (await fetch(url)).text(), "text/html");
+                        const apps = [...doc.querySelectorAll(".apps-list li, #main h1")];
+                        names.push(apps.filter((a) => a.querySelector(".official")?.textContent.trim()).length + "/" + apps.length);
+                    }
+                    return names.join();
+                });
+                if (badges !== "1/2,0/1,1/1") {
+                    throw new Error(`official applications in the list, of robot, of NERDZ: ${badges}`);
+                }
+                // deleted once its owner writes its name; an official one can't be
+                const manage = async (id) => {
+                    await page.click("#prefbar #applications");
+                    await page.waitForSelector(`#content .manage[data-id="${id}"]`, { timeout: 8000 });
+                    await page.click(`#content .manage[data-id="${id}"]`);
+                    await page.waitForSelector("#content #edappform", { timeout: 8000 });
+                };
+                await manage(3);
+                const refused = await page.evaluate(async () => {
+                    const body = new URLSearchParams({ id: "3", tok: document.querySelector("#edappform input[name=tok]").value, confirm: "NERDZ" });
+                    return (await (await fetch("/pages/preferences/applications.html.html.json.php?action=delete", { method: "POST", body })).json()).status;
+                });
+                if (refused !== "error" || (await page.$("#delappform"))) {
+                    throw new Error("an official application can be deleted");
+                }
+                await manage(1);
+                await page.type("#delappform input[name=confirm]", "Robot");
+                await page.click("#delappform [type=submit]");
+                await page.waitForFunction(() => document.querySelector("#res2").textContent.includes(": "), { timeout: 8000 });
+                await page.screenshot({ path: path.join(OUT, "shots", "user-application-delete.png"), fullPage: true });
+                await page.$eval("#delappform input[name=confirm]", (i) => { i.value = "robot"; });
+                await page.click("#delappform [type=submit]");
+                await page.waitForFunction(() => document.querySelector("#content .manage[data-id='3']") && !document.querySelector("#content .manage[data-id='1']"), { timeout: 8000 });
             }
         }
         // the theme and accent tiles apply at once and are stored; then back to the defaults

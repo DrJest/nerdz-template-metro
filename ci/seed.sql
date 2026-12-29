@@ -61,6 +61,8 @@ hello to you', now() - interval '90 minutes'),
 INSERT INTO groups_posts("from","to",message,time) VALUES (1,1,'Welcome to the **compilers** project. #compilers', now() - interval '5 hours');
 INSERT INTO groups_comments("from","to",hpid,message,time) VALUES (2,1,1,'first!', now() - interval '4 hours');
 INSERT INTO pms("from","to",message,time) VALUES (2,1,'hi there, how are you?', now() - interval '2 hours'),(1,2,'all good, building a new template', now() - interval '1 hour'),(2,1,'cool, show me!', now() - interval '30 minutes');
+-- a second conversation, older and with nothing to read: /pm.php?with=ada opens it, not the first
+INSERT INTO pms("from","to",message,time,to_read) VALUES (1,5,'the notes about the engine are great', now() - interval '1 day', FALSE);
 INSERT INTO thumbs(hpid,"from","to",vote) VALUES (6,2,1,1),(6,5,1,1),(3,1,6,1);
 -- the fifth vote of the post is a notification
 INSERT INTO thumbs(hpid,"from","to",vote) VALUES (6,3,1,1),(6,6,1,1),(6,7,1,-1);
@@ -68,6 +70,10 @@ INSERT INTO reactions(hpid,"from",reaction) SELECT 6, 5, id FROM reaction_images
 INSERT INTO bookmarks(hpid,"from") VALUES (3,1);
 
 INSERT INTO oauth2_clients(name,description,secret,redirect_uri,user_id,scope) VALUES ('robot','A robot','sha256:not-the-hash-of-anything','https://example.com/cb',1,'base:read');
+-- the public list has only the applications whose owners want it (the migration 026 of nerdz-api)
+INSERT INTO oauth2_clients(name,description,secret,redirect_uri,user_id,scope,listed) VALUES ('bridge',E'Comments from elsewhere.\nhttps://example.com/bridge?a=1&amp;b=2.','','https://example.com/cb2',2,'messages:read messages:write profile:read projects:read media:read media:write',TRUE);
+-- an official one (the migration 027 of nerdz-api): a badge, and the first of the list
+INSERT INTO oauth2_clients(name,description,secret,redirect_uri,user_id,scope,listed,official) VALUES ('NERDZ','The app','','https://example.com/cb3',1,'profile:read',TRUE,TRUE);
 
 -- the logged-in test user browses with this template (guests get it as template 0, see stack.sh)
 UPDATE profiles SET template = '1', mobile_template = '1' WHERE counter = 1;
